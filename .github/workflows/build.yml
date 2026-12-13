@@ -1,0 +1,39 @@
+name: Build AudioLink (macOS & Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            name: macOS
+            artifact_path: |
+              build/AudioLink_artefacts/Release/AU
+              build/AudioLink_artefacts/Release/VST3
+              build/AudioLinkMIDI_artefacts/Release/AU
+          - os: windows-latest
+            name: Windows
+            artifact_path: |
+              build/AudioLink_artefacts/Release/VST3
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Plugins
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload Plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioLink-${{ matrix.name }}
+          path: ${{ matrix.artifact_path }}
