@@ -123,7 +123,8 @@ public:
         int ready = fifo.getNumReady();
 
         // Consumer-side overrun trimming (strict SPSC safe)
-        const int maxAllowed = juce::jmax(targetJitterFrames * 2 + numSamples, numSamples * 4);
+        // Give generous headroom for Wi-Fi LAN burst arrivals
+        const int maxAllowed = juce::jmax(targetJitterFrames * 3 + numSamples * 2, numSamples * 6);
         if (ready > maxAllowed)
         {
             const int toDrop = ready - juce::jmax(targetJitterFrames, numSamples);
@@ -134,6 +135,7 @@ public:
             }
         }
 
+        bool justPrimed = false;
         if (!primed.load(std::memory_order_relaxed))
         {
             if (ready < juce::jmax(numSamples, targetJitterFrames))
@@ -142,13 +144,44 @@ public:
                 return false;
             }
             primed.store(true, std::memory_order_relaxed);
+            justPrimed = true;
         }
 
         if (ready < numSamples)
         {
-            // Underrun: re-prime to avoid crackling
+            // Underrun: gracefully fade out any remaining samples to avoid harsh clicks
             primed.store(false, std::memory_order_relaxed);
             dest.clear();
+            if (ready > 0)
+            {
+                int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+                fifo.prepareToRead(ready, start1, size1, start2, size2);
+                auto* outL = dest.getWritePointer(0);
+                auto* outR = (dest.getNumChannels() > 1) ? dest.getWritePointer(1) : nullptr;
+                if (size1 > 0)
+                {
+                    std::memcpy(outL, leftData.data() + start1, static_cast<size_t>(size1) * sizeof(float));
+                    if (outR != nullptr)
+                        std::memcpy(outR, rightData.data() + start1, static_cast<size_t>(size1) * sizeof(float));
+                }
+                if (size2 > 0)
+                {
+                    std::memcpy(outL + size1, leftData.data() + start2, static_cast<size_t>(size2) * sizeof(float));
+                    if (outR != nullptr)
+                        std::memcpy(outR + size1, rightData.data() + start2, static_cast<size_t>(size2) * sizeof(float));
+                }
+                fifo.finishedRead(size1 + size2);
+
+                const int fadeLen = juce::jmin(ready, 32);
+                const int fadeStart = ready - fadeLen;
+                for (int i = 0; i < fadeLen; ++i)
+                {
+                    const float gain = 1.0f - static_cast<float>(i + 1) / static_cast<float>(fadeLen);
+                    outL[fadeStart + i] *= gain;
+                    if (outR != nullptr)
+                        outR[fadeStart + i] *= gain;
+                }
+            }
             return false;
         }
 
@@ -172,6 +205,18 @@ public:
         }
 
         fifo.finishedRead(size1 + size2);
+
+        if (justPrimed)
+        {
+            const int fadeLen = juce::jmin(numSamples, 32);
+            for (int i = 0; i < fadeLen; ++i)
+            {
+                const float gain = static_cast<float>(i) / static_cast<float>(fadeLen);
+                outL[i] *= gain;
+                if (outR != nullptr)
+                    outR[i] *= gain;
+            }
+        }
         return true;
     }
 

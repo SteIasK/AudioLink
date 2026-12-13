@@ -86,8 +86,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AudioLinkProcessor::createPa
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("bufferMs", 1),
         "Buffer (ms)",
-        juce::NormalisableRange<float>(2.0f, 60.0f, 1.0f),
-        8.0f));
+        juce::NormalisableRange<float>(2.0f, 150.0f, 1.0f),
+        20.0f));
 
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID("muteLocal", 1),
@@ -639,11 +639,12 @@ AudioLinkProcessor::NetworkSenderThread::NetworkSenderThread(AudioLinkProcessor&
 
 void AudioLinkProcessor::NetworkSenderThread::run()
 {
-    juce::DatagramSocket socket(false);
+    juce::DatagramSocket socket(false, juce::SocketOptions{}.withSendBufferSize(512 * 1024));
     socket.bindToPort(0);
 
     std::vector<uint8_t> packetBuf(sizeof(audiolink::PacketHeader) + audiolink::kMaxAudioFramesPerPacket * 2 * sizeof(float));
-    juce::AudioBuffer<float> popBuf(2, audiolink::kMaxAudioFramesPerPacket);
+    std::array<float, audiolink::kMaxAudioFramesPerPacket> popL {};
+    std::array<float, audiolink::kMaxAudioFramesPerPacket> popR {};
 
     while (!threadShouldExit())
     {
@@ -673,10 +674,11 @@ void AudioLinkProcessor::NetworkSenderThread::run()
             didWork = true;
         }
 
-        // 2. Drain Audio queue in MTU-safe chunks (128 frames)
+        // 2. Drain Audio queue in MTU-safe chunks (128 frames) without dropping host blocks
         while (owner.txAudioRing.getNumReady() >= audiolink::kMaxAudioFramesPerPacket)
         {
-            if (!owner.txAudioRing.popToBuffer(popBuf, 0))
+            const int popped = owner.txAudioRing.popUpTo(popL.data(), popR.data(), audiolink::kMaxAudioFramesPerPacket);
+            if (popped < audiolink::kMaxAudioFramesPerPacket)
                 break;
 
             audiolink::PacketHeader hdr;
@@ -689,12 +691,10 @@ void AudioLinkProcessor::NetworkSenderThread::run()
 
             std::memcpy(packetBuf.data(), &hdr, sizeof(hdr));
             auto* dst = reinterpret_cast<float*>(packetBuf.data() + sizeof(hdr));
-            const auto* srcL = popBuf.getReadPointer(0);
-            const auto* srcR = popBuf.getReadPointer(1);
             for (int i = 0; i < audiolink::kMaxAudioFramesPerPacket; ++i)
             {
-                dst[i * 2]     = srcL[i];
-                dst[i * 2 + 1] = srcR[i];
+                dst[i * 2]     = popL[static_cast<size_t>(i)];
+                dst[i * 2 + 1] = popR[static_cast<size_t>(i)];
             }
 
             const int totalBytes = static_cast<int>(sizeof(hdr) + audiolink::kMaxAudioFramesPerPacket * 2 * sizeof(float));
@@ -724,7 +724,19 @@ void AudioLinkProcessor::NetworkReceiverThread::run()
     int boundMidiPort = -1;
 
     std::vector<uint8_t> recvBuf(4096);
+    std::vector<float> srcL(audiolink::kMaxAudioFramesPerPacket + 2, 0.0f);
+    std::vector<float> srcR(audiolink::kMaxAudioFramesPerPacket + 2, 0.0f);
+    std::vector<float> resampledInterleaved(audiolink::kMaxAudioFramesPerPacket * 8, 0.0f);
+
     double lastBeaconMs = 0.0;
+    double lastDrainMs = 0.0;
+    double lastAudioPacketMs = 0.0;
+    uint32_t lastAudioSeq = 0;
+    bool hasLastAudioSeq = false;
+
+    double resamplePhase = 0.0;
+    float prevSampleL = 0.0f;
+    float prevSampleR = 0.0f;
 
     while (!threadShouldExit())
     {
@@ -749,10 +761,14 @@ void AudioLinkProcessor::NetworkReceiverThread::run()
             audioSocket.reset();
             boundAudioPort = -1;
             owner.rxAudioRing.reset();
+            hasLastAudioSeq = false;
+            resamplePhase = 0.0;
+            prevSampleL = 0.0f;
+            prevSampleR = 0.0f;
 
             if (desiredAudioPort > 0)
             {
-                auto s = std::make_unique<juce::DatagramSocket>(true);
+                auto s = std::make_unique<juce::DatagramSocket>(true, juce::SocketOptions{}.withReceiveBufferSize(512 * 1024));
                 if (s->bindToPort(desiredAudioPort))
                 {
                     audioSocket = std::move(s);
@@ -769,7 +785,7 @@ void AudioLinkProcessor::NetworkReceiverThread::run()
 
             if (desiredMidiPort > 0)
             {
-                auto s = std::make_unique<juce::DatagramSocket>(true);
+                auto s = std::make_unique<juce::DatagramSocket>(true, juce::SocketOptions{}.withReceiveBufferSize(128 * 1024));
                 if (s->bindToPort(desiredMidiPort))
                 {
                     midiSocket = std::move(s);
@@ -780,56 +796,139 @@ void AudioLinkProcessor::NetworkReceiverThread::run()
 
         bool gotPacket = false;
 
+        // Drain ALL queued audio packets in a tight loop to handle Wi-Fi LAN bursts cleanly
         if (audioSocket != nullptr && audioSocket->waitUntilReady(true, 2) > 0)
         {
-            juce::String senderIp;
-            int senderPort = 0;
-            const int bytesRead = audioSocket->read(recvBuf.data(), static_cast<int>(recvBuf.size()), false, senderIp, senderPort);
-            if (bytesRead >= static_cast<int>(sizeof(audiolink::PacketHeader)))
+            int burstCount = 0;
+            do
             {
-                audiolink::PacketHeader hdr;
-                std::memcpy(&hdr, recvBuf.data(), sizeof(hdr));
-                if (hdr.magic == audiolink::kMagic && hdr.type == static_cast<uint8_t>(audiolink::PacketType::Audio))
+                juce::String senderIp;
+                int senderPort = 0;
+                const int bytesRead = audioSocket->read(recvBuf.data(), static_cast<int>(recvBuf.size()), false, senderIp, senderPort);
+                if (bytesRead >= static_cast<int>(sizeof(audiolink::PacketHeader)))
                 {
-                    const int expectedPayload = static_cast<int>(hdr.payloadSize) * static_cast<int>(hdr.channels) * static_cast<int>(sizeof(float));
-                    if (hdr.channels >= 1 && hdr.channels <= 2 && bytesRead >= static_cast<int>(sizeof(hdr)) + expectedPayload)
+                    audiolink::PacketHeader hdr;
+                    std::memcpy(&hdr, recvBuf.data(), sizeof(hdr));
+                    if (hdr.magic == audiolink::kMagic && hdr.type == static_cast<uint8_t>(audiolink::PacketType::Audio))
                     {
-                        const auto* samples = reinterpret_cast<const float*>(recvBuf.data() + sizeof(hdr));
-                        owner.rxAudioRing.pushInterleaved(samples, hdr.payloadSize, hdr.channels);
-                        owner.lastRxAudioMs.store(static_cast<int64_t>(juce::Time::getMillisecondCounterHiRes()), std::memory_order_relaxed);
-                        if (senderIp.isNotEmpty())
-                            owner.discovery->recordActivePeerForChannel(channel, senderIp);
-                        gotPacket = true;
+                        const int numFrames = static_cast<int>(hdr.payloadSize);
+                        const int expectedPayload = numFrames * static_cast<int>(hdr.channels) * static_cast<int>(sizeof(float));
+                        if (numFrames > 0 && hdr.channels >= 1 && hdr.channels <= 2
+                            && bytesRead >= static_cast<int>(sizeof(hdr)) + expectedPayload)
+                        {
+                            const double pktNowMs = juce::Time::getMillisecondCounterHiRes();
+                            const bool streamReset = (!hasLastAudioSeq) || ((pktNowMs - lastAudioPacketMs) > 500.0);
+                            const int32_t seqDiff = static_cast<int32_t>(hdr.sequence - lastAudioSeq);
+
+                            // Accept if stream just started/restarted, or packet is newer (or sender restarted seq)
+                            if (streamReset || seqDiff > 0 || seqDiff < -100)
+                            {
+                                lastAudioSeq = hdr.sequence;
+                                hasLastAudioSeq = true;
+                                lastAudioPacketMs = pktNowMs;
+
+                                const auto* samples = reinterpret_cast<const float*>(recvBuf.data() + sizeof(hdr));
+                                const double dstRate = owner.currentSampleRate.load(std::memory_order_relaxed);
+                                const double srcRate = (hdr.sampleRate >= 8000 && hdr.sampleRate <= 384000)
+                                                       ? static_cast<double>(hdr.sampleRate) : dstRate;
+
+                                if (dstRate <= 0.0 || std::abs(srcRate - dstRate) < 1.0)
+                                {
+                                    owner.rxAudioRing.pushInterleaved(samples, numFrames, hdr.channels);
+                                }
+                                else
+                                {
+                                    // Linear-interpolation resampling when Mac Logic & Windows Bitwig sample rates differ
+                                    if (static_cast<size_t>(numFrames + 2) > srcL.size())
+                                    {
+                                        srcL.resize(static_cast<size_t>(numFrames + 2), 0.0f);
+                                        srcR.resize(static_cast<size_t>(numFrames + 2), 0.0f);
+                                    }
+
+                                    srcL[0] = prevSampleL;
+                                    srcR[0] = prevSampleR;
+                                    for (int i = 0; i < numFrames; ++i)
+                                    {
+                                        const float l = samples[i * hdr.channels];
+                                        const float r = (hdr.channels > 1) ? samples[i * hdr.channels + 1] : l;
+                                        srcL[static_cast<size_t>(i + 1)] = l;
+                                        srcR[static_cast<size_t>(i + 1)] = r;
+                                    }
+
+                                    const double step = srcRate / dstRate;
+                                    const int maxOutFrames = static_cast<int>(std::ceil(static_cast<double>(numFrames) / step)) + 4;
+                                    if (static_cast<size_t>(maxOutFrames * 2) > resampledInterleaved.size())
+                                        resampledInterleaved.resize(static_cast<size_t>(maxOutFrames * 2), 0.0f);
+
+                                    int outCount = 0;
+                                    while (resamplePhase < static_cast<double>(numFrames))
+                                    {
+                                        const int idx0 = static_cast<int>(resamplePhase);
+                                        const int idx1 = idx0 + 1;
+                                        const float frac = static_cast<float>(resamplePhase - static_cast<double>(idx0));
+                                        resampledInterleaved[static_cast<size_t>(outCount * 2)] =
+                                            srcL[static_cast<size_t>(idx0)] + (srcL[static_cast<size_t>(idx1)] - srcL[static_cast<size_t>(idx0)]) * frac;
+                                        resampledInterleaved[static_cast<size_t>(outCount * 2 + 1)] =
+                                            srcR[static_cast<size_t>(idx0)] + (srcR[static_cast<size_t>(idx1)] - srcR[static_cast<size_t>(idx0)]) * frac;
+                                        ++outCount;
+                                        resamplePhase += step;
+                                    }
+                                    resamplePhase -= static_cast<double>(numFrames);
+                                    prevSampleL = srcL[static_cast<size_t>(numFrames)];
+                                    prevSampleR = srcR[static_cast<size_t>(numFrames)];
+
+                                    if (outCount > 0)
+                                        owner.rxAudioRing.pushInterleaved(resampledInterleaved.data(), outCount, 2);
+                                }
+
+                                owner.lastRxAudioMs.store(static_cast<int64_t>(pktNowMs), std::memory_order_relaxed);
+                                if (senderIp.isNotEmpty())
+                                    owner.discovery->recordActivePeerForChannel(channel, senderIp);
+                                gotPacket = true;
+                            }
+                        }
                     }
                 }
-            }
+                ++burstCount;
+            } while (burstCount < 64 && !threadShouldExit() && audioSocket->waitUntilReady(true, 0) > 0);
         }
 
-        if (midiSocket != nullptr && midiSocket->waitUntilReady(true, 2) > 0)
+        // Drain ALL queued MIDI packets
+        if (midiSocket != nullptr && midiSocket->waitUntilReady(true, (audioSocket == nullptr) ? 2 : 0) > 0)
         {
-            juce::String senderIp;
-            int senderPort = 0;
-            const int bytesRead = midiSocket->read(recvBuf.data(), static_cast<int>(recvBuf.size()), false, senderIp, senderPort);
-            if (bytesRead >= static_cast<int>(sizeof(audiolink::PacketHeader)))
+            int burstCount = 0;
+            do
             {
-                audiolink::PacketHeader hdr;
-                std::memcpy(&hdr, recvBuf.data(), sizeof(hdr));
-                if (hdr.magic == audiolink::kMagic && hdr.type == static_cast<uint8_t>(audiolink::PacketType::Midi))
+                juce::String senderIp;
+                int senderPort = 0;
+                const int bytesRead = midiSocket->read(recvBuf.data(), static_cast<int>(recvBuf.size()), false, senderIp, senderPort);
+                if (bytesRead >= static_cast<int>(sizeof(audiolink::PacketHeader)))
                 {
-                    if (hdr.payloadSize > 0 && hdr.payloadSize <= audiolink::kMaxMidiBytes
-                        && bytesRead >= static_cast<int>(sizeof(hdr)) + hdr.payloadSize)
+                    audiolink::PacketHeader hdr;
+                    std::memcpy(&hdr, recvBuf.data(), sizeof(hdr));
+                    if (hdr.magic == audiolink::kMagic && hdr.type == static_cast<uint8_t>(audiolink::PacketType::Midi))
                     {
-                        owner.rxMidiRing.push(recvBuf.data() + sizeof(hdr), hdr.payloadSize);
-                        owner.lastRxMidiMs.store(static_cast<int64_t>(juce::Time::getMillisecondCounterHiRes()), std::memory_order_relaxed);
-                        if (senderIp.isNotEmpty())
-                            owner.discovery->recordActivePeerForChannel(channel, senderIp);
-                        gotPacket = true;
+                        if (hdr.payloadSize > 0 && hdr.payloadSize <= audiolink::kMaxMidiBytes
+                            && bytesRead >= static_cast<int>(sizeof(hdr)) + hdr.payloadSize)
+                        {
+                            owner.rxMidiRing.push(recvBuf.data() + sizeof(hdr), hdr.payloadSize);
+                            owner.lastRxMidiMs.store(static_cast<int64_t>(juce::Time::getMillisecondCounterHiRes()), std::memory_order_relaxed);
+                            if (senderIp.isNotEmpty())
+                                owner.discovery->recordActivePeerForChannel(channel, senderIp);
+                            gotPacket = true;
+                        }
                     }
                 }
-            }
+                ++burstCount;
+            } while (burstCount < 64 && !threadShouldExit() && midiSocket->waitUntilReady(true, 0) > 0);
         }
 
-        owner.drainCaptureFifos();
+        // Throttle capture FIFO draining to ~30ms so we don't contend on locks during audio packet bursts
+        if (nowMs - lastDrainMs >= 30.0)
+        {
+            owner.drainCaptureFifos();
+            lastDrainMs = nowMs;
+        }
 
         if (!gotPacket && audioSocket == nullptr && midiSocket == nullptr)
             juce::Thread::sleep(15);

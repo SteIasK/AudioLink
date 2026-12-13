@@ -177,7 +177,7 @@ private:
     std::array<double, 16> autoReplyTimes {};
 
     juce::CriticalSection txLock;
-    juce::DatagramSocket txSocket { false };
+    juce::DatagramSocket txSocket { true };
     bool txSocketBound = false;
 };
 

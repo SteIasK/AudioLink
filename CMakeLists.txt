@@ -27,8 +27,10 @@ FetchContent_MakeAvailable(JUCE)
 # ------------------------------------------------------------------------------
 if(APPLE)
     set(AUDIOLINK_FORMATS AU VST3)
+    set(AUDIOLINK_COPY_AFTER_BUILD TRUE)
 else()
     set(AUDIOLINK_FORMATS VST3)
+    set(AUDIOLINK_COPY_AFTER_BUILD FALSE)
 endif()
 
 juce_add_plugin(AudioLink
@@ -39,7 +41,7 @@ juce_add_plugin(AudioLink
     NEEDS_MIDI_OUTPUT TRUE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    COPY_PLUGIN_AFTER_BUILD TRUE
+    COPY_PLUGIN_AFTER_BUILD ${AUDIOLINK_COPY_AFTER_BUILD}
     PLUGIN_MANUFACTURER_CODE Alnk
     PLUGIN_CODE Aln1
     FORMATS ${AUDIOLINK_FORMATS}
